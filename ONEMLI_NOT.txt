@@ -1,0 +1,1 @@
+Bu paket HARITALAMAYI KAPATIR; kategori taramasini ve kaynak detay dogrulamasini guclendirir. Kaynak site engeli/sorunu devam ederse ilanlar gecici olarak gorunmeyebilir. Aninda kaldirma garantisi yoktur.

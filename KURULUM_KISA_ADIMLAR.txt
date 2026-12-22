@@ -1,0 +1,6 @@
+1. ZIP dosyasini sag tikla, TUMUNU AYIKLA.
+2. Klasordeki GUNCELLE.cmd dosyasini calistir.
+3. Testler basarili ise GUNCELLE yazarak onayla.
+4. Komut D1'e YENI TABLO EKLER, mevcut ilanlari silmez; ardindan Worker'i yayinlar.
+5. /api/status icinde release=15.6 kontrol et.
+6. Ilk dogrulamalar ilerledikce aktif ilanlar kademeli gorunur.
