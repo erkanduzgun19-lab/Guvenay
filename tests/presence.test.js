@@ -18,7 +18,7 @@ test('İlan yayında değil banneri bulunan 200 yanıt aramadan kaldırılır',a
  await scheduledRun(env,{presenceOnly:true});
  assert.equal((await api(env,'/api/listings')).items.length,1);
  db.raw.prepare("UPDATE listing_presence SET checked_at='2026-01-01T00:00:00Z' WHERE listing_id='129070'").run();
- globalThis.fetch=async()=>new Response('<html><body><h1>Çorum satılık daire</h1><div>Bu İlan Yayında Değil !</div><p>İlan No 129070</p><p>Bu sayfaya ait fiyat 1.985.000 TL</p></body></html>');
+ globalThis.fetch=async()=>new Response('<html><body><h1>Çorum satılık daire</h1><div>Bu İlan Yayında Değil !</div><p>İlan No 129070</p><p>Bu sayfaya ait fiyat 1.985.000 TL, ilan detayları site içeriği ile listelenmektedir. Çorum Ulukavak merkez mahallesi konum bilgilerinin doğrulanması gereklidir.</p></body></html>');
  await scheduledRun(env,{presenceOnly:true});
  assert.equal(db.raw.prepare("SELECT active FROM listings WHERE id='129070'").get().active,0);
  assert.equal(db.raw.prepare("SELECT status FROM listing_presence WHERE listing_id='129070'").get().status,'gone');
