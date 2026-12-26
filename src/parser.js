@@ -53,7 +53,13 @@ export function parseCategoryHtml(raw, category){
  const countText=plain(html);
  const expected=numberTR(countText.match(/\b([\d.,]+)\s+ilan\s+bulundu/i)?.[1]||'')||0;
  const pageFromLinks=[...html.matchAll(/(?:[?&](?:amp;)?p=)(\d+)/g)].map(m=>Number(m[1])).filter(n=>n>0&&n<2000);
- const pageSize=items.length>=5?items.length:12;const pages=Math.max(1,...pageFromLinks,expected?Math.ceil(expected/pageSize):1);
+ const pageSize=items.length>=5?items.length:12;
+ const estimatedPages=expected?Math.ceil(expected/pageSize):1;
+ // Some filter/search links also contain `p=`. A spurious ?p=500 must not
+ // force a 500-page crawl when the category reports roughly 50 pages.
+ const plausibleMax=expected?Math.max(estimatedPages+4,Math.ceil(estimatedPages*1.3)):300;
+ const plausibleLinks=pageFromLinks.filter(page=>page<=plausibleMax);
+ const pages=Math.max(1,estimatedPages,...plausibleLinks);
  return {items,expected,pages:Math.min(pages,300),pageSize};
 }
 // Harita verisi ayrıştırma: gerçek marker ile yalnızca harita merkezini birbirine karıştırma.
