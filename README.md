@@ -1,6 +1,6 @@
 # Güvenay Akıllı İlan PRO
 
-Güvenay Gayrimenkul'ün mevcut Cloudflare Workers + D1 tabanlı ilan arama projesinin V15.6.1 kaynak kodu.
+Güvenay Gayrimenkul'ün mevcut Cloudflare Workers + D1 tabanlı ilan arama projesinin V15.6.2 kaynak kodu.
 
 **Canlı Worker:** https://guvenay-akilli-ilan.erkanduzgun19.workers.dev/
 

@@ -34,3 +34,77 @@ test('Bir kategori taraması hata verse bile farklı kategoriye devam edilir',as
  assert.notEqual(result.pages[0].category,result.pages[1].category);
  assert.equal(db.raw.prepare("SELECT active FROM listings WHERE id='129070'").get().active,1);
 });
+
+const categoryDoc=(id='129071')=>`<html><body>20 ilan bulundu<table><tr><td>Daire</td><td><a href="/guvenay-corum-cepni-satilik-daire/${id}/">Güvenay Çorum Çepni Satılık 3+1 Daire</a></td><td>150</td><td>3+1</td><td>3.500.000</td><td>20.12.2026</td><td>Çorum Merkez Çepni Mah.</td></tr><tr><td>Daire</td><td><a href="/guvenay-corum-ulukavak-satilik-daire/129072/">Güvenay Çorum Ulukavak Satılık Daire</a></td><td>120</td><td>2+1</td><td>2.500.000</td><td>20.12.2026</td><td>Çorum Merkez Ulukavak Mah.</td></tr><tr><td>Daire</td><td><a href="/guvenay-corum-kale-satilik-daire/129073/">Güvenay Çorum Kale Satılık Daire</a></td><td>110</td><td>2+1</td><td>2.400.000</td><td>20.12.2026</td><td>Çorum Merkez Kale Mah.</td></tr></table></body></html>`;
+
+test('İlk sayfa güncel tarama derin imleci sıfırlamadan ilanı kaydeder',async t=>{
+ const db=new DB(),env=await insert(db),old=globalThis.fetch;
+ db.raw.exec("INSERT INTO crawl_state(category,path,next_page,last_attempt,last_success) VALUES('Konut','/kategori/konut/7/',31,'2026-12-23T00:00:00Z','2026-12-23T00:00:00Z')");
+ db.raw.exec("UPDATE crawl_state SET retry_after='2099-01-01T00:00:00Z' WHERE category='Konut'");
+ globalThis.fetch=async ()=>new Response(categoryDoc());t.after(()=>globalThis.fetch=old);
+ const results=await scheduledRun(env,{listingOnly:true});
+ assert.ok(results.pages.some(x=>x.headOnly&&x.page===1));
+ assert.equal(db.raw.prepare("SELECT next_page FROM crawl_state WHERE category='Konut'").get().next_page,31);
+ assert.ok(db.raw.prepare('SELECT COUNT(*) n FROM listings').get().n>=4);
+ assert.equal(db.raw.prepare("SELECT value FROM metadata WHERE key='head_scan_Arsa - Arazi'").get()?.value!==undefined,true);
+});
+
+test('İlk sayfa taraması hata alsa da sonraki çalışmada diğer kategori seçilir',async t=>{
+ const db=new DB(),env=await insert(db),old=globalThis.fetch;
+ globalThis.fetch=async()=>new Response('Source failed',{status:503});t.after(()=>globalThis.fetch=old);
+ const one=await scheduledRun(env,{listingOnly:true});
+ const two=await scheduledRun(env,{listingOnly:true});
+ const first=one.pages.find(x=>x.headOnly)?.category;
+ const second=two.pages.find(x=>x.headOnly)?.category;
+ assert.ok(first);assert.ok(second);assert.notEqual(first,second);
+ assert.equal(db.raw.prepare("SELECT COUNT(*) n FROM listings").get().n,1);
+});
+
+test('Derin taramada geçici kaynak hatası imleci başa döndürmez',async t=>{
+ const db=new DB(),env=await insert(db),old=globalThis.fetch;
+ db.raw.exec("INSERT INTO crawl_state(category,path,next_page,last_attempt) VALUES('Konut','/kategori/konut/7/',25,'2026-01-01T00:00:00Z')");
+ globalThis.fetch=async()=>new Response('Busy',{status:503});t.after(()=>globalThis.fetch=old);
+ const run=await scheduledRun(env,{listingOnly:true});
+ assert.ok(run.pages.some(x=>x.category==='Konut'&&x.page===25&&x.restart===false));
+ assert.equal(db.raw.prepare("SELECT next_page FROM crawl_state WHERE category='Konut'").get().next_page,25);
+ assert.equal(db.raw.prepare("SELECT active FROM listings WHERE id='129070'").get().active,1);
+});
+
+test('Dakikalık doğrulama ve beş dakikalık kategori taraması birbirinden ayrılır',async t=>{
+ const db=new DB(),env=await insert(db),old=globalThis.fetch;
+ const calls=[];globalThis.fetch=async u=>{calls.push(String(u));return String(u).includes('/kategori/')?new Response(categoryDoc()):new Response(doc('129070'))};t.after(()=>globalThis.fetch=old);
+ const ctx={promises:[],waitUntil(p){this.promises.push(p)}};
+ await worker.scheduled({cron:'* * * * *'},env,ctx);await Promise.all(ctx.promises);
+ assert.ok(calls.some(u=>u.includes('/129070/')));assert.equal(calls.some(u=>u.includes('/kategori/')),false);
+ calls.length=0;ctx.promises=[];
+ await worker.scheduled({cron:'*/5 * * * *'},env,ctx);await Promise.all(ctx.promises);
+ assert.ok(calls.some(u=>u.includes('/kategori/')));assert.equal(calls.some(u=>u.includes('/129070/')),false);
+ assert.equal((await api(env,'/api/status')).release,'15.6.2');
+});
+
+test('Derin sayfa 1 hatası, ilk sayfa rotasyonunu kilitlemez',async t=>{
+ const db=new DB(),env=await insert(db),old=globalThis.fetch;
+ globalThis.fetch=async()=>new Response('Ulaşım hatası',{status:503});t.after(()=>globalThis.fetch=old);
+ const first=await scheduledRun(env,{listingOnly:true});
+ const second=await scheduledRun(env,{listingOnly:true});
+ const a=db.raw.prepare("SELECT key,value FROM metadata WHERE key LIKE 'head_attempt_%' ORDER BY key").all();
+ assert.ok(first.pages.length>=1);assert.ok(second.pages.length>=1);
+ assert.ok(a.length>=2);
+});
+
+test('Sağlık API ilk sayfa hata kaydını ve derin hata kaydını ayrı verir',async()=>{
+ const db=new DB(),env=await insert(db);
+ db.raw.prepare("INSERT INTO metadata(key,value) VALUES('head_error_Konut','2026-12-25 | Kaynak HTTP 503')").run();
+ const status=await api(env,'/api/health');
+ assert.equal(status.health,'attention');
+ assert.equal(status.headErrors.length,1);
+ assert.equal(status.headErrors[0].category,'Konut');
+});
+
+test('Yabancı filtre bağlantısındaki p=500, gerçek sayfa sayısını 500 yapmaz',()=>{
+ const html=categoryDoc().replace('</body>', '<a href="?p=500">Yan menü filtresi</a><a href="?p=7">7</a></body>').replace('20 ilan bulundu','600 ilan bulundu');
+ const parsed=parseCategoryHtml(html,'Konut');
+ assert.equal(parsed.items.length,3);
+ assert.equal(parsed.expected,600);
+ assert.equal(parsed.pages,50);
+});

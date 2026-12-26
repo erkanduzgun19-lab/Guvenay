@@ -1,6 +1,8 @@
 import {CATEGORIES,parseCategoryHtml,categoryUrl} from './parser.js';
 import {classifyListingDetail} from './presence.js';
 const SOURCE='https://www.guvenaygayrimenkul.com.tr';
+const CATEGORY_FETCH_TIMEOUT_MS=20000;
+const DETAIL_FETCH_TIMEOUT_MS=10000;
 const HEADERS={'cache-control':'no-store, no-cache, must-revalidate','content-type':'application/json; charset=utf-8','x-content-type-options':'nosniff'};
 const json=(v,s=200)=>new Response(JSON.stringify(v),{status:s,headers:HEADERS});
 const err=(m,s=400)=>json({ok:false,error:m},s);
@@ -8,15 +10,20 @@ const iso=()=>new Date().toISOString();
 const bound=(x,min,max,f)=>Number.isFinite(Number(x))?Math.max(min,Math.min(max,Math.trunc(Number(x)))):f;
 const allowed=u=>{try{const x=new URL(u);return x.protocol==='https:'&&x.origin===SOURCE}catch{return false}};
 const canonical=x=>({id:String(x.id),category:x.category||'',title:x.title||'',url:x.url||'',status:x.status||'',room:x.room||'',price:x.price==null?null:Math.round(+x.price),m2:x.m2==null?null:+x.m2,location:x.location||'',property_type:x.property_type||'',date:x.date||'',source:'guvenay',lat:x.lat??null,lon:x.lon??null,coord_source:x.coord_source||null,map_status:x.map_status||null});
-async function fetchPage(url,{allowGone=false}={}){
+async function fetchPage(url,{allowGone=false,timeoutMs=DETAIL_FETCH_TIMEOUT_MS}={}){
  if(!allowed(url))throw new Error('İzin verilmeyen URL');
- const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),10000);
+ const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),timeoutMs);
  try{
-  const r=await fetch(url,{signal:ctrl.signal,redirect:'follow',headers:{Accept:'text/html','User-Agent':'Mozilla/5.0 (compatible; GuvenayPortfolioIndexer/1.2)'}});
+  const r=await fetch(url,{signal:ctrl.signal,redirect:'follow',headers:{Accept:'text/html','Accept-Language':'tr-TR,tr;q=0.9','User-Agent':'Mozilla/5.0 (compatible; GuvenayPortfolioIndexer/1.3)'}});
+  // Redirects to unrelated hosts cannot be accepted as authoritative listing data.
+  if(r.url&&!allowed(r.url))throw new Error('Kaynak farklı siteye yönlendirdi');
   if((r.status===404||r.status===410)&&allowGone)return {gone:true,status:r.status,url:r.url};
   if(!r.ok)throw new Error('Kaynak HTTP '+r.status);
   const html=await r.text();if(html.length<150)throw new Error('Kaynak sayfası boş');
   return {html,url:r.url,status:r.status,gone:false};
+ }catch(e){
+  if(ctrl.signal.aborted||e?.name==='AbortError'||/operation was aborted/i.test(String(e?.message||'')))throw new Error('Kaynak zaman aşımı / istek iptali ('+Math.round(timeoutMs/1000)+' sn sınır)');
+  throw e;
  }finally{clearTimeout(timer)}
 }
 async function meta(db,key,val){await db.prepare('INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(key,val).run()}
@@ -78,50 +85,94 @@ async function verifySome(db,limit=15){
  for(let i=0;i<rows.length;i+=4)checks.push(...await Promise.all(rows.slice(i,i+4).map(r=>checkOne(db,r))));
  await meta(db,'last_presence_run',iso());return checks;
 }
-async function crawlOnePage(db,cat){
- const page=Math.max(1,cat.next_page||1),now=iso();
+function crawlBackoffMs(reason,page){
+ if(/\b429\b|too many requests|rate limit/i.test(reason))return 15*60000;
+ if(/zaman aşımı|timeout|aborted/i.test(reason))return 4*60000;
+ if(/ayrıştırılamadı|geçerli ilan satırı|boş kategori/i.test(reason))return 8*60000;
+ return page>1?5*60000:8*60000;
+}
+async function crawlOnePage(db,cat,{headOnly=false}={}){
+ const page=headOnly?1:Math.max(1,cat.next_page||1),now=iso();
  try{
-  const response=await fetchPage(categoryUrl(cat.path,page)),parsed=parseCategoryHtml(response.html,cat.category);
+  const response=await fetchPage(categoryUrl(cat.path,page),{timeoutMs:CATEGORY_FETCH_TIMEOUT_MS});
+  const parsed=parseCategoryHtml(response.html,cat.category);
   if(!parsed.items.length)throw new Error('İlan ayrıştırılamadı veya boş kategori');
   if(parsed.expected>36&&parsed.items.length<3)throw new Error('Sayfada yeterli geçerli ilan satırı yok');
   let saved=0;for(const x of parsed.items)if(await upsertListing(db,x,cat.round_number||1))saved++;
-  const total=bound(parsed.pages,1,300,page),finished=page>=total;
-  if(finished){
-   const seen=await db.prepare('SELECT COUNT(*) n FROM listings WHERE category=? AND seen_round=?').bind(cat.category,cat.round_number||1).first();
-   const expected=parsed.expected||cat.expected_count||0;
-   if(expected>0&&Number(seen?.n||0)>=expected*.95){
-    await db.prepare('UPDATE listings SET missing_rounds=missing_rounds+1 WHERE category=? AND seen_round<? AND active=1').bind(cat.category,cat.round_number||1).run();
-    const {results}=await db.prepare('SELECT id,price FROM listings WHERE category=? AND seen_round<? AND missing_rounds>=2 AND active=1 LIMIT 50').bind(cat.category,cat.round_number||1).all();
-    for(const x of results||[])await removeListing(db,x);
+  const total=bound(parsed.pages,1,300,1),finished=!headOnly&&page>=total;
+  if(headOnly){
+   // A head scan discovers new listings without rewinding the deep-pagination cursor.
+   await db.prepare('UPDATE crawl_state SET expected_count=? WHERE category=?').bind(parsed.expected||cat.expected_count||0,cat.category).run();
+   await meta(db,'head_attempt_'+cat.category,now);
+   await meta(db,'head_scan_'+cat.category,now);
+   await meta(db,'head_error_'+cat.category,'');
+  }else{
+   if(finished){
+    const seen=await db.prepare('SELECT COUNT(*) n FROM listings WHERE category=? AND seen_round=?').bind(cat.category,cat.round_number||1).first();
+    const expected=parsed.expected||cat.expected_count||0;
+    if(expected>0&&Number(seen?.n||0)>=expected*.95){
+     await db.prepare('UPDATE listings SET missing_rounds=missing_rounds+1 WHERE category=? AND seen_round<? AND active=1').bind(cat.category,cat.round_number||1).run();
+     const {results}=await db.prepare('SELECT id,price FROM listings WHERE category=? AND seen_round<? AND missing_rounds>=2 AND active=1 LIMIT 50').bind(cat.category,cat.round_number||1).all();
+     for(const x of results||[])await removeListing(db,x);
+    }
    }
+   await db.prepare('UPDATE crawl_state SET next_page=?,page_count=?,expected_count=?,completed_rounds=completed_rounds+?,round_number=round_number+?,last_attempt=?,last_success=?,last_error=NULL,retry_after=NULL WHERE category=?').bind(finished?1:page+1,total,parsed.expected||cat.expected_count||0,finished?1:0,finished?1:0,now,now,cat.category).run();
   }
-  await db.prepare('UPDATE crawl_state SET next_page=?,page_count=?,expected_count=?,completed_rounds=completed_rounds+?,round_number=round_number+?,last_attempt=?,last_success=?,last_error=NULL,retry_after=NULL WHERE category=?').bind(finished?1:page+1,total,parsed.expected||cat.expected_count||0,finished?1:0,finished?1:0,now,now,cat.category).run();
   await meta(db,'last_success',now);await revision(db);
-  return {category:cat.category,page,saved,next:finished?1:page+1,complete:finished};
+  return {category:cat.category,page,saved,next:headOnly?cat.next_page:(finished?1:page+1),complete:finished,headOnly};
  }catch(e){
-  const reason=String(e?.message||e).slice(0,180),restart=page>1;
-  await db.prepare('UPDATE crawl_state SET next_page=?,last_attempt=?,last_error=?,retry_after=? WHERE category=?').bind(restart?1:page,now,reason,new Date(Date.now()+(restart?5:20)*60000).toISOString(),cat.category).run();
-  return {category:cat.category,page,error:reason,restart};
+  const reason=String(e?.message||e).slice(0,180);
+  // Reset a stale *structurally invalid* deep cursor, but retry transient network
+  // failures at the same page instead of losing hours of pagination progress.
+  const invalidPage=/ayrıştırılamadı|geçerli ilan satırı|boş kategori|kaynak sayfası boş/i.test(reason);
+  const restart=!headOnly&&page>1&&invalidPage;
+  if(headOnly){
+   await meta(db,'head_attempt_'+cat.category,now);
+   await meta(db,'head_error_'+cat.category,now+' | '+reason);
+  }else{
+   await db.prepare('UPDATE crawl_state SET next_page=?,last_attempt=?,last_error=?,retry_after=? WHERE category=?').bind(restart?1:page,now,reason,new Date(Date.now()+crawlBackoffMs(reason,page)).toISOString(),cat.category).run();
+  }
+  return {category:cat.category,page,error:reason,restart,headOnly};
  }
 }
 export async function scheduledRun(env,{presenceOnly=false,listingOnly=false}={}){
  if(!env.DB)throw new Error('D1 bağlı değil');const db=env.DB;await ensureState(db);
- // A failed category must not block unrelated healthy categories. Avoid retrying
- // the same category twice in the same scheduled invocation.
- const pages=[];if(!presenceOnly){const now=iso(),attempted=[];for(let i=0;i<2;i++){
-  const sql="SELECT * FROM crawl_state WHERE (retry_after IS NULL OR retry_after<=?) "+(attempted.length?'AND category NOT IN ('+attempted.map(()=>'?').join(',')+') ':'')+"ORDER BY COALESCE(last_success,'') ASC,last_attempt ASC LIMIT 1";
-  const cat=await db.prepare(sql).bind(now,...attempted).first();if(!cat)break;
-  attempted.push(cat.category);
-  const result=await crawlOnePage(db,cat);pages.push(result);
- }}
- const presence=listingOnly?[]:await verifySome(db,15);return {pages,presence};
+ const pages=[];
+ if(!presenceOnly){
+  const now=iso();
+  // Prioritize the oldest successful DEEP cursor, but run only one sequential
+  // deep request per tick to leave time for a fresh first-page scan.
+  const cat=await db.prepare("SELECT * FROM crawl_state WHERE retry_after IS NULL OR retry_after<=? ORDER BY COALESCE(last_success,'') ASC,last_attempt ASC LIMIT 1").bind(now).first();
+  if(cat)pages.push(await crawlOnePage(db,cat));
+  // All six category heads rotate independently of the deep scan. New listings
+  // are discoverable even while another category is on page 30 or retrying.
+  const head=await db.prepare(`SELECT c.* FROM crawl_state c ORDER BY
+   COALESCE((SELECT m.value FROM metadata m WHERE m.key='head_attempt_'||c.category),'') ASC,
+   c.category ASC LIMIT 1`).first();
+  if(head){
+   if(cat&&head.category===cat.category&&Number(cat.next_page||1)===1){
+    // A deep page-1 request also counts as a head check. Advance the rotation
+    // even when that request fails, preventing one slow category from starving all others.
+    const result=pages[0],stamp=iso();
+    await meta(db,'head_attempt_'+head.category,stamp);
+    if(result?.error)await meta(db,'head_error_'+head.category,stamp+' | '+result.error);
+    else {await meta(db,'head_scan_'+head.category,stamp);await meta(db,'head_error_'+head.category,'');}
+   }else pages.push(await crawlOnePage(db,head,{headOnly:true}));
+  }
+ }
+ const presence=listingOnly?[]:await verifySome(db,15);
+ return {pages,presence};
 }
 const freshnessHours=6,cutoff=()=>new Date(Date.now()-freshnessHours*3600000).toISOString();
 async function status(db){
  const stats=await db.prepare(`SELECT COUNT(*) AS indexed,SUM(CASE WHEN l.active=1 THEN 1 ELSE 0 END) active,SUM(CASE WHEN l.active=1 AND p.status='live' AND p.good_at>=? THEN 1 ELSE 0 END) verified,SUM(CASE WHEN l.active=0 THEN 1 ELSE 0 END) archived FROM listings l LEFT JOIN listing_presence p ON p.listing_id=l.id`).bind(cutoff()).first();
- const {results:categories}=await db.prepare('SELECT category,next_page,page_count,completed_rounds,last_success,last_error,retry_after FROM crawl_state ORDER BY category').all();
+ const {results:categories}=await db.prepare(`SELECT c.category,c.next_page,c.page_count,c.expected_count,c.completed_rounds,c.last_success,c.last_error,c.retry_after,
+  (SELECT m.value FROM metadata m WHERE m.key='head_scan_'||c.category) last_head_scan,
+  (SELECT m.value FROM metadata m WHERE m.key='head_attempt_'||c.category) last_head_attempt,
+  (SELECT m.value FROM metadata m WHERE m.key='head_error_'||c.category) last_head_error
+  FROM crawl_state c ORDER BY c.category`).all();
  const get=async k=>(await db.prepare('SELECT value FROM metadata WHERE key=?').bind(k).first())?.value||null;
- return json({ok:true,version:15,release:'15.6.1',mode:'central',count:stats?.verified||0,indexed:stats?.indexed||0,active:stats?.active||0,verified:stats?.verified||0,archived:stats?.archived||0,pendingVerification:Math.max(0,(stats?.active||0)-(stats?.verified||0)),freshnessHours,lastUpdated:await get('last_success'),lastPresenceRun:await get('last_presence_run'),catalogRevision:await get('catalog_revision'),authoritative:categories?.length===CATEGORIES.length&&categories.every(c=>c.completed_rounds>=2),categories:categories||[]});
+ return json({ok:true,version:15,release:'15.6.2',mode:'central',count:stats?.verified||0,indexed:stats?.indexed||0,active:stats?.active||0,verified:stats?.verified||0,archived:stats?.archived||0,pendingVerification:Math.max(0,(stats?.active||0)-(stats?.verified||0)),freshnessHours,lastUpdated:await get('last_success'),lastPresenceRun:await get('last_presence_run'),catalogRevision:await get('catalog_revision'),authoritative:categories?.length===CATEGORIES.length&&categories.every(c=>c.completed_rounds>=2),categories:categories||[]});
 }
 async function healthApi(db){
  const stats=await db.prepare(`SELECT COUNT(*) AS indexed_count,
@@ -131,11 +182,12 @@ async function healthApi(db){
   SUM(CASE WHEN p.status='uncertain' THEN 1 ELSE 0 END) uncertain
   FROM listings l LEFT JOIN listing_presence p ON p.listing_id=l.id`).bind(cutoff()).first();
  const {results:errors}=await db.prepare('SELECT category,next_page,last_success,last_error,retry_after FROM crawl_state WHERE last_error IS NOT NULL ORDER BY category').all();
+ const {results:headErrors}=await db.prepare("SELECT substr(key,12) category,value AS detail FROM metadata WHERE key LIKE 'head_error_%' AND value<>'' ORDER BY key").all();
  const last=await db.prepare("SELECT value FROM metadata WHERE key='last_presence_run'").first();
  const {results:unverified}=await db.prepare("SELECT l.id,l.title,l.url,p.status,p.checked_at,p.reason FROM listings l LEFT JOIN listing_presence p ON l.id=p.listing_id WHERE l.active=1 AND (p.status IS NULL OR p.status<>'live' OR p.good_at IS NULL OR p.good_at<?) ORDER BY COALESCE(p.checked_at,'') LIMIT 20").bind(cutoff()).all();
- return json({ok:true,release:'15.6.1',health:!errors?.length&&Number(stats?.verified)>0?'healthy':'attention',indexed:stats?.indexed_count||0,active:stats?.active||0,verified:stats?.verified||0,archived:stats?.archived||0,uncertain:stats?.uncertain||0,
+ return json({ok:true,release:'15.6.2',health:!errors?.length&&!headErrors?.length&&Number(stats?.verified)>0?'healthy':'attention',indexed:stats?.indexed_count||0,active:stats?.active||0,verified:stats?.verified||0,archived:stats?.archived||0,uncertain:stats?.uncertain||0,
   pendingVerification:Math.max(0,Number(stats?.active||0)-Number(stats?.verified||0)),
-  categoryErrors:errors||[],lastPresenceRun:last?.value||null,unverifiedSample:unverified||[],
+  categoryErrors:errors||[],headErrors:headErrors||[],lastPresenceRun:last?.value||null,unverifiedSample:unverified||[],
   warning:'Kaynak 404/410 veya ilan numarası teyidine dayalı gecikmeli kontrol; anlık kaldırma garantisi yoktur.'});
 }
 async function listingsApi(db,q){
@@ -171,5 +223,5 @@ export default {
    return err('API bulunamadı',404);
   }catch(e){console.error('Güvenay Worker',e);return err('API işlemi başarısız: '+String(e?.message||e).slice(0,140),500)}
  },
- async scheduled(event,env,ctx){const presenceOnly=String(event?.cron||'').trim()!=='*/5 * * * *';ctx.waitUntil(scheduledRun(env,{presenceOnly}).then(x=>console.log('Güvenay doğrulama',JSON.stringify({pages:x.pages,checked:x.presence.length}))).catch(e=>console.error('Güvenay tarama hatası',e)))}
+ async scheduled(event,env,ctx){const listingOnly=String(event?.cron||'').trim()==='*/5 * * * *';ctx.waitUntil(scheduledRun(env,{presenceOnly:!listingOnly,listingOnly}).then(x=>console.log('Güvenay doğrulama',JSON.stringify({pages:x.pages,checked:x.presence.length}))).catch(e=>console.error('Güvenay tarama hatası',e)))}
 };

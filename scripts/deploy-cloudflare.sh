@@ -1,9 +1,8 @@
 #!/bin/sh
-# Continuous deployment runner for Cloudflare Workers Builds.
-# POSIX shell compatible; Cloudflare runs this script with `sh`.
+# Cloudflare Workers Builds: test and deploy to EXISTING guvenay-akilli-ilan.
 set -eu
 cd "$(dirname "$0")/.."
-echo 'GUVENAY V15.6.1 - verifying tests'
+echo 'GUVENAY V15.6.2 - verifying tests'
 npm test
 echo 'Applying idempotent presence schema to the existing D1 database'
 npx wrangler d1 execute guvenay-pro-data --remote --file=migrations/0002_presence.sql --yes
