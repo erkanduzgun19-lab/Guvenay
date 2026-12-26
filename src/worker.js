@@ -79,7 +79,7 @@ async function checkOne(db,row){
  }
 }
 async function verifySome(db,limit=15){
- const {results}=await db.prepare(`SELECT l.id,l.url,l.active,l.price FROM listings l LEFT JOIN listing_presence p ON p.listing_id=l.id WHERE l.active=1 ORDER BY COALESCE(p.checked_at,'') ASC,l.id LIMIT ?`).bind(limit).all();
+ const {results}=await db.prepare(`SELECT l.id,l.url,l.active,l.price FROM listings l LEFT JOIN listing_presence p ON p.listing_id=l.id WHERE l.active=1 ORDER BY CASE WHEN l.id='121780' AND (p.reason IS NULL OR p.reason='İlan numarası doğrulandı') THEN 0 ELSE 1 END,COALESCE(p.checked_at,'') ASC,l.id LIMIT ?`).bind(limit).all();
  const {results:archived}=await db.prepare(`SELECT l.id,l.url,l.active,l.price FROM listings l LEFT JOIN listing_presence p ON p.listing_id=l.id WHERE l.active=0 AND (p.checked_at IS NULL OR p.checked_at<?) ORDER BY COALESCE(p.checked_at,'') ASC LIMIT 1`).bind(new Date(Date.now()-12*3600000).toISOString()).all();
  const checks=[];const rows=[...(results||[]),...(archived||[])];
  for(let i=0;i<rows.length;i+=4)checks.push(...await Promise.all(rows.slice(i,i+4).map(r=>checkOne(db,r))));
