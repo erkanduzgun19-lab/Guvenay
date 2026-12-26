@@ -5,6 +5,25 @@ const doc=id=>`<html><h1>Güvenay Çorum Satılık Daire</h1> Çorum Çepni Merk
 async function insert(db){const env={DB:db,ADMIN_TOKEN:'secret',ASSETS:{fetch:()=>new Response('ok')}};const r=await worker.fetch(new Request('https://test.local/api/admin/import',{method:'POST',headers:{authorization:'Bearer secret','content-type':'application/json'},body:JSON.stringify({listings:[{id:'129070',title:'Çorum Çepni Satılık Daire',url:'https://www.guvenaygayrimenkul.com.tr/guvenay-test/129070/',category:'Konut',price:3500000}]})}),env);assert.equal((await r.json()).imported,1);return env}
 const api=async(env,path)=>(await (await worker.fetch(new Request('https://test.local'+path),env)).json());
 test('Kesin ilan ID doğrulanır, farklı sayfa reddedilir',()=>{assert.equal(classifyListingDetail(doc('129070'),'129070').state,'live');assert.equal(classifyListingDetail(doc('129071'),'129070').state,'uncertain');assert.equal(classifyListingDetail('<h1>İlan yayından kaldırıldı</h1>','129070').state,'gone')});
+test('121780 gerçek olay: İlan numarası olsa bile Bu İlan Yayında Değil uyarısı önce gelir',()=>{
+ const html='<html><body><h1>Güvenay - Çorum Ulukavak Adliye Civarı Satılık 3+1 Daire</h1><section>Bu İlan Yayında Değil !</section><p>İlan No: 121780</p><p>Fiyat: 1.985.000 TL</p></body></html>';
+ assert.equal(classifyListingDetail(html,'121780').state,'gone');
+ assert.equal(classifyListingDetail('<h1>Güvenay Satılık Daire</h1><p>İlan Artık Yayında Değil!</p><b>İlan No 121780</b>','121780').state,'gone');
+ assert.equal(classifyListingDetail(doc('121780'),'121780').state,'live');
+});
+test('İlan yayında değil banneri bulunan 200 yanıt aramadan kaldırılır',async t=>{
+ const db=new DB(),env=await insert(db),old=globalThis.fetch;
+ globalThis.fetch=async()=>new Response(doc('129070'));
+ t.after(()=>globalThis.fetch=old);
+ await scheduledRun(env,{presenceOnly:true});
+ assert.equal((await api(env,'/api/listings')).items.length,1);
+ db.raw.prepare("UPDATE listing_presence SET checked_at='2026-01-01T00:00:00Z' WHERE listing_id='129070'").run();
+ globalThis.fetch=async()=>new Response('<html><body><h1>Çorum satılık daire</h1><div>Bu İlan Yayında Değil !</div><p>İlan No 129070</p><p>Bu sayfaya ait fiyat 1.985.000 TL</p></body></html>');
+ await scheduledRun(env,{presenceOnly:true});
+ assert.equal(db.raw.prepare("SELECT active FROM listings WHERE id='129070'").get().active,0);
+ assert.equal(db.raw.prepare("SELECT status FROM listing_presence WHERE listing_id='129070'").get().status,'gone');
+ assert.equal((await api(env,'/api/listings')).items.length,0);
+});
 test('Doğrulama yoksa API ilanı göstermez, 404 sonrası devreden çıkar',async t=>{const db=new DB(),env=await insert(db),old=globalThis.fetch;globalThis.fetch=async()=>new Response('gone',{status:404});t.after(()=>globalThis.fetch=old);assert.equal((await api(env,'/api/listings')).items.length,0);await scheduledRun(env,{presenceOnly:true});assert.equal(db.raw.prepare("SELECT active FROM listings WHERE id='129070'").get().active,0);assert.equal((await api(env,'/api/listings')).items.length,0);assert.equal((await api(env,'/api/activity')).items[0].event_type,'removed')});
 test('Doğru 200 yanıtı sonrası ilan aktif hale gelir',async t=>{const db=new DB(),env=await insert(db),old=globalThis.fetch;globalThis.fetch=async()=>new Response(doc('129070'));t.after(()=>globalThis.fetch=old);await scheduledRun(env,{presenceOnly:true});assert.equal((await api(env,'/api/status')).verified,1);assert.equal((await api(env,'/api/listings')).items[0].id,'129070')});
 test('503 kaynak arızası silme sebebi değildir',async t=>{const db=new DB(),env=await insert(db),old=globalThis.fetch;globalThis.fetch=async()=>new Response('Error',{status:503});t.after(()=>globalThis.fetch=old);await scheduledRun(env,{presenceOnly:true});assert.equal(db.raw.prepare("SELECT active FROM listings WHERE id='129070'").get().active,1);assert.equal((await api(env,'/api/listings')).items.length,0)});
