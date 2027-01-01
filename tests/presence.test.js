@@ -127,3 +127,11 @@ test('Yabancı filtre bağlantısındaki p=500, gerçek sayfa sayısını 500 ya
  assert.equal(parsed.expected,600);
  assert.equal(parsed.pages,50);
 });
+
+// Regression: observed 01.01.2027 in Kat Karşılığı Arsa, 12 + 6 items.
+test('Kısa son sayfa kategori sayısını şişirmez',()=>{
+ const rows=Array.from({length:6},(_,i)=>`<tr><td>Arsa</td><td><a href="/guvenay-kat-karsiligi-arsa/${95020+i}/">Güvenay Çorum Kat Karşılığı Arsa</a></td><td>500</td><td>01.01.2027</td></tr>`).join('');
+ const html=`<p>18 ilan bulundu</p><table>${rows}</table><a href="?p=1&amp;id=66&amp;sorting=date-desc">1</a><a href="?sorting=price-desc&amp;id=66&amp;p=2">Fiyat</a><a href="?p=500">Filtre</a>`;
+ const parsed=parseCategoryHtml(html,'Kat Karşılığı Arsa');
+ assert.equal(parsed.items.length,6);assert.equal(parsed.expected,18);assert.equal(parsed.pageSize,12);assert.equal(parsed.pages,2);
+});

@@ -53,7 +53,9 @@ export function parseCategoryHtml(raw, category){
  const countText=plain(html);
  const expected=numberTR(countText.match(/\b([\d.,]+)\s+ilan\s+bulundu/i)?.[1]||'')||0;
  const pageFromLinks=[...html.matchAll(/(?:[?&](?:amp;)?p=)(\d+)/g)].map(m=>Number(m[1])).filter(n=>n>0&&n<2000);
- const pageSize=items.length>=5?items.length:12;
+ // The source uses 12 listings per normal page. A short final page must not
+ // be mistaken for a smaller page size (18 listings: 12 + 6, not 3 pages).
+ const pageSize=Math.max(12,items.length);
  const estimatedPages=expected?Math.ceil(expected/pageSize):1;
  // Some filter/search links also contain `p=`. A spurious ?p=500 must not
  // force a 500-page crawl when the category reports roughly 50 pages.
